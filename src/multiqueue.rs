@@ -421,8 +421,12 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
             }
             dependently_mut(seen_tag, &mut read_cell.val, |rv_ref| {
                 let rval = op(rv_ref);
-                RW::drop_in_place(rv_ref);
+                // Retire the slot before destroying it. `RW::drop_in_place` runs the
+                // element's `Drop`, which may unwind; if the commit came afterwards it
+                // would be skipped, leaving the already-destroyed slot inside the range
+                // that `Drop for MultiQueue` walks.
                 ctail_attempt.commit_direct(1, Release);
+                RW::drop_in_place(rv_ref);
                 Ok(rval)
             })
         }
