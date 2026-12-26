@@ -183,7 +183,8 @@ impl Wait for BlockingWait {
         loop {
             {
                 let mut lock = self.lock.lock();
-                self.waiters.fetch_add(1, SeqCst);
+                self.waiters.fetch_add(1, Relaxed);
+                fence(SeqCst);
                 if check(seq, w_pos, wc) {
                     self.waiters.fetch_sub(1, Relaxed);
                     return;
@@ -346,6 +347,32 @@ mod test {
         drop(tx);
         drop(rx);
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[test]
+    fn test_blockingwait_nospin_wakeup_and_disconnect_stress() {
+        use mpmc::mpmc_queue_with;
+
+        for round in 0..200 {
+            let (tx, rx) = mpmc_queue_with::<usize, BlockingWait>(4, BlockingWait::with_spins(0, 0));
+            let items = 16;
+            scope(|s| {
+                s.spawn(move || {
+                    for i in 0..items {
+                        if (i + round) % 3 == 0 {
+                            yield_now();
+                        }
+                        while tx.try_send(i).is_err() {
+                            yield_now();
+                        }
+                    }
+                });
+                for expected in 0..items {
+                    assert_eq!(rx.recv().unwrap(), expected);
+                }
+                assert!(rx.recv().is_err());
+            });
+        }
     }
 
 }
