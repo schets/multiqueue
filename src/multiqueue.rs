@@ -174,6 +174,9 @@ pub struct InnerSend<RW: QueueRW<T>, T> {
     queue: Arc<MultiQueue<RW, T>>,
     token: *const MemToken,
     state: Cell<QueueState>,
+    local_head: Cell<usize>,
+    local_tail: Cell<usize>,
+    mask: usize,
 }
 
 pub struct InnerRecv<RW: QueueRW<T>, T> {
@@ -265,6 +268,9 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
             queue: qarc.clone(),
             state: Cell::new(QueueState::Uni),
             token: qarc.manager.get_token(),
+            local_head: Cell::new(0),
+            local_tail: Cell::new(0),
+            mask: (capacity - 1) as usize,
         };
 
         let mreader = InnerRecv {
@@ -300,15 +306,16 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
                 match transaction.commit(1, Relaxed) {
                     Some(new_transaction) => transaction = new_transaction,
                     None => {
-                        let current_tag = write_cell.wraps.load(Relaxed);
-
-                        // This will delay the dropping of the exsisting item until
-                        // after the write is done. This will have a marginal effect on
-                        // throughput in most cases but will really help latency.
-                        // Hopefully the compiler is smart enough to get rid of this
-                        // when there's no drop
-                        let _possible_drop = if RW::do_drop() && !is_tagged(current_tag) {
-                            Some(ptr::read(&write_cell.val))
+                        // This will delay the dropping of the existing item until
+                        // after the write is done. Skip the tag load and read entirely
+                        // when T does not need drop.
+                        let _possible_drop = if RW::do_drop() && mem::needs_drop::<T>() {
+                            let current_tag = write_cell.wraps.load(Relaxed);
+                            if !is_tagged(current_tag) {
+                                Some(ptr::read(&write_cell.val))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -321,6 +328,7 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
         }
     }
 
+    #[inline]
     pub fn try_send_single(&self, val: T) -> Result<(), TrySendError<T>> {
         let transaction = self.head.load_transaction(Relaxed);
         let (chead, wrap_valid_tag) = transaction.get();
@@ -339,9 +347,13 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
             }
             fence(Acquire);
             transaction.commit_direct(1, Relaxed);
-            let current_tag = write_cell.wraps.load(Relaxed);
-            let _possible_drop = if RW::do_drop() && !is_tagged(current_tag) {
-                Some(ptr::read(&write_cell.val))
+            let _possible_drop = if RW::do_drop() && mem::needs_drop::<T>() {
+                let current_tag = write_cell.wraps.load(Relaxed);
+                if !is_tagged(current_tag) {
+                    Some(ptr::read(&write_cell.val))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -351,9 +363,10 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
         }
     }
 
+    #[inline]
     pub fn try_recv(&self, reader: &Reader) -> Result<T, (*const AtomicUsize, TryRecvError)> {
         let mut ctail_attempt = reader.load_attempt(Relaxed);
-        let is_single = reader.is_single();
+        let is_single = ctail_attempt.is_single();
         unsafe {
             loop {
                 let (ctail, wrap_valid_tag) = ctail_attempt.get();
@@ -375,8 +388,8 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
                     }
                     return Err((&read_cell.wraps, TryRecvError::Empty));
                 }
-                let ref_cell = &*self.refs.offset(ctail);
                 if !is_single {
+                    let ref_cell = &*self.refs.offset(ctail);
                     RW::inc_ref(&ref_cell.refcnt);
                     if reader.load_count(Relaxed) != wrap_valid_tag {
                         RW::dec_ref(&ref_cell.refcnt);
@@ -387,6 +400,7 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
                 let rval = dependently_mut(seen_tag, &mut read_cell.val, |rc| RW::get_val(rc));
                 fence(Release);
                 if !is_single {
+                    let ref_cell = &*self.refs.offset(ctail);
                     RW::dec_ref(&ref_cell.refcnt);
                 }
                 match ctail_attempt.commit_attempt(1, Relaxed) {
@@ -400,6 +414,7 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
         }
     }
 
+    #[inline]
     pub fn try_recv_view<R, F: FnOnce(&T) -> R>
         (&self,
          op: F,
@@ -456,6 +471,43 @@ impl<RW: QueueRW<T>, T> MultiQueue<RW, T> {
 
 impl<RW: QueueRW<T>, T> InnerSend<RW, T> {
     #[inline(always)]
+    fn try_send_single_cached(&self, val: T) -> Result<(), TrySendError<T>> {
+        let head = self.local_head.get();
+        let chead = (head & self.mask) as isize;
+        let wrap = self.mask.wrapping_add(1);
+        let prev_wrap = rm_tag(head.wrapping_sub(wrap));
+        if prev_wrap == self.local_tail.get() {
+            let new_tail = self.queue.reload_tail_single(head);
+            self.local_tail.set(new_tail);
+            if prev_wrap == new_tail {
+                return Err(TrySendError::Full(val));
+            }
+        }
+        unsafe {
+            let write_cell = &mut *self.queue.data.offset(chead);
+            let ref_cell = &*self.queue.refs.offset(chead);
+            if !RW::check_ref(&ref_cell.refcnt) {
+                return Err(TrySendError::Full(val));
+            }
+            fence(Acquire);
+            self.local_head.set(rm_tag(head.wrapping_add(1)));
+            let _possible_drop = if RW::do_drop() && mem::needs_drop::<T>() {
+                let current_tag = write_cell.wraps.load(Relaxed);
+                if !is_tagged(current_tag) {
+                    Some(ptr::read(&write_cell.val))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            ptr::write(&mut write_cell.val, val);
+            write_cell.wraps.store(head, Release);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     pub fn try_send(&self, val: T) -> Result<(), TrySendError<T>> {
         let signal = self.queue
             .manager
@@ -468,12 +520,14 @@ impl<RW: QueueRW<T>, T> InnerSend<RW, T> {
             }
         }
         let val = match self.state.get() {
-            QueueState::Uni => self.queue.try_send_single(val),
+            QueueState::Uni => self.try_send_single_cached(val),
             QueueState::Multi => {
                 if self.queue.writers.load(Relaxed) == 1 {
                     fence(Acquire);
+                    self.local_head.set(self.queue.head.load_raw(Relaxed));
+                    self.local_tail.set(self.queue.tail_cache.load(Relaxed));
                     self.state.set(QueueState::Uni);
-                    self.queue.try_send_single(val)
+                    self.try_send_single_cached(val)
                 } else {
                     self.queue.try_send_multi(val)
                 }
@@ -964,11 +1018,18 @@ impl Wait for FutWait {
 
 impl<RW: QueueRW<T>, T> Clone for InnerSend<RW, T> {
     fn clone(&self) -> InnerSend<RW, T> {
-        self.state.set(QueueState::Multi);
+        if let QueueState::Uni = self.state.get() {
+            self.queue.head.store_raw(self.local_head.get(), Relaxed);
+            self.queue.tail_cache.store(self.local_tail.get(), Relaxed);
+            self.state.set(QueueState::Multi);
+        }
         let rval = InnerSend {
             queue: self.queue.clone(),
             state: Cell::new(QueueState::Multi),
             token: self.queue.manager.get_token(),
+            local_head: Cell::new(0),
+            local_tail: Cell::new(0),
+            mask: self.mask,
         };
         self.queue.writers.fetch_add(1, SeqCst);
         rval
@@ -1017,6 +1078,9 @@ impl Clone for FutWait {
 
 impl<RW: QueueRW<T>, T> Drop for InnerSend<RW, T> {
     fn drop(&mut self) {
+        if let QueueState::Uni = self.state.get() {
+            self.queue.head.store_raw(self.local_head.get(), Relaxed);
+        }
         self.queue.writers.fetch_sub(1, SeqCst);
         fence(SeqCst);
         self.queue.manager.remove_token(self.token);
@@ -1032,6 +1096,9 @@ impl<RW: QueueRW<T>, T> Drop for InnerRecv<RW, T> {
 
 impl<RW: QueueRW<T>, T> Drop for MultiQueue<RW, T> {
     fn drop(&mut self) {
+        if !mem::needs_drop::<T>() {
+            return;
+        }
         if RW::do_drop() {
             // everything that's tagged shouldn't be dropped
             // otherwise, everything else is valid and waiting to be read

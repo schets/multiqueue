@@ -12,8 +12,8 @@
 //! let _ = broadcast_queue_with::<usize, YieldingWait>(10, YieldingWait::new());
 //! let _ = broadcast_queue_with::<usize, BlockingWait>(10, BlockingWait::new());
 //! ```
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicUsize, fence};
 use std::thread::yield_now;
 
 use countedindex::{past, rm_tag};
@@ -65,6 +65,7 @@ pub struct YieldingWait {
 pub struct BlockingWait {
     spins_first: usize,
     spins_yield: usize,
+    waiters: AtomicUsize,
     lock: parking_lot::Mutex<bool>,
     condvar: parking_lot::Condvar,
 }
@@ -110,6 +111,7 @@ impl BlockingWait {
         BlockingWait {
             spins_first: spins_first,
             spins_yield: spins_yield,
+            waiters: AtomicUsize::new(0),
             lock: parking_lot::Mutex::new(false),
             condvar: parking_lot::Condvar::new(),
         }
@@ -181,23 +183,26 @@ impl Wait for BlockingWait {
         loop {
             {
                 let mut lock = self.lock.lock();
+                self.waiters.fetch_add(1, SeqCst);
                 if check(seq, w_pos, wc) {
+                    self.waiters.fetch_sub(1, Relaxed);
                     return;
                 }
                 self.condvar.wait(&mut lock);
+                self.waiters.fetch_sub(1, Relaxed);
             }
             if check(seq, w_pos, wc) {
                 return;
             }
-
         }
     }
 
+    #[inline(always)]
     fn notify(&self) {
-        // I don't try and do any flag tricks here to avoid the notify
-        // since they would require a store-load fence or an rmw operation.
-        // on top of potentially doing the mutex and condition variable.
-        // The fast path here is pretty fast anyways
+        fence(SeqCst);
+        if self.waiters.load(Relaxed) == 0 {
+            return;
+        }
         let _lock = self.lock.lock();
         self.condvar.notify_all();
     }
@@ -303,6 +308,44 @@ mod test {
     #[test]
     fn test_blockingwait_nospin() {
         test_waiter(BlockingWait::with_spins(0, 0));
+    }
+
+    #[test]
+    fn test_cached_index_uni_multi_transitions() {
+        use std::sync::Arc;
+        use mpmc::mpmc_queue;
+
+        let (tx, rx) = mpmc_queue::<Arc<usize>>(8);
+        // Uni -> push 3 items
+        for i in 0..3 {
+            tx.try_send(Arc::new(i)).unwrap();
+        }
+        // Single -> recv 1 item
+        assert_eq!(*rx.try_recv().unwrap(), 0);
+        // Uni -> Multi producer transition
+        let tx2 = tx.clone();
+        tx2.try_send(Arc::new(3)).unwrap();
+        drop(tx2);
+        // Multi -> Uni producer transition
+        tx.try_send(Arc::new(4)).unwrap();
+
+        // Single -> Multi consumer transition
+        let rx2 = rx.clone();
+        assert_eq!(*rx2.try_recv().unwrap(), 1);
+        drop(rx2);
+        // Multi -> Single consumer transition
+        assert_eq!(*rx.try_recv().unwrap(), 2);
+        assert_eq!(*rx.try_recv().unwrap(), 3);
+        assert_eq!(*rx.try_recv().unwrap(), 4);
+        assert!(rx.try_recv().is_err());
+
+        // Leave an unread Drop item to verify Drop flushes cached head
+        let sentinel = Arc::new(99);
+        tx.try_send(sentinel.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&sentinel), 2);
+        drop(tx);
+        drop(rx);
+        assert_eq!(Arc::strong_count(&sentinel), 1);
     }
 
 }

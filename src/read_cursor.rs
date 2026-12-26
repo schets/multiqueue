@@ -25,6 +25,7 @@ struct ReaderMeta {
 #[derive(Clone)]
 pub struct Reader {
     state: Cell<ReaderState>,
+    local_pos: Cell<usize>,
     pos: *const ReaderPos,
     meta: *const ReaderMeta,
 }
@@ -34,6 +35,7 @@ pub struct Reader {
 /// readers
 pub struct ReadAttempt<'a> {
     linked: Transaction<'a>,
+    local_pos: &'a Cell<usize>,
     state: ReaderState,
 }
 
@@ -56,10 +58,16 @@ impl<'a> ReadAttempt<'a> {
     }
 
     #[inline(always)]
+    pub fn is_single(&self) -> bool {
+        self.state == ReaderState::Single
+    }
+
+    #[inline(always)]
     pub fn commit_attempt(self, by: Index, ord: Ordering) -> Option<ReadAttempt<'a>> {
         match self.state {
             ReaderState::Single => {
-                self.linked.commit_direct(by, ord);
+                let next = self.linked.commit_direct(by, ord);
+                self.local_pos.set(next);
                 None
             }
             ReaderState::Multi => {
@@ -67,6 +75,7 @@ impl<'a> ReadAttempt<'a> {
                     Some(transaction) => {
                         Some(ReadAttempt {
                                  linked: transaction,
+                                 local_pos: self.local_pos,
                                  state: ReaderState::Multi,
                              })
                     }
@@ -80,13 +89,15 @@ impl<'a> ReadAttempt<'a> {
     pub fn reload(self) -> ReadAttempt<'a> {
         ReadAttempt {
             linked: self.linked.reload(),
+            local_pos: self.local_pos,
             state: self.state,
         }
     }
 
     #[inline(always)]
     pub fn commit_direct(self, by: Index, ord: Ordering) {
-        self.linked.commit_direct(by, ord);
+        let next = self.linked.commit_direct(by, ord);
+        self.local_pos.set(next);
     }
 }
 
@@ -94,16 +105,36 @@ impl Reader {
     /// Could this be done in a more compiler-friendly way
     #[inline(always)]
     pub fn load_attempt(&self, ord: Ordering) -> ReadAttempt {
-        if self.state.get() == ReaderState::Multi {
-            if unsafe { (*self.meta).num_consumers.load(Ordering::Relaxed) } == 1 {
-                fence(Ordering::Acquire);
-                self.state.set(ReaderState::Single);
-            }
-        }
-        unsafe {
-            ReadAttempt {
-                linked: (*self.pos).pos_data.load_transaction(ord),
-                state: self.state.get(),
+        match self.state.get() {
+            ReaderState::Single => unsafe {
+                ReadAttempt {
+                    linked: (*self.pos).pos_data.from_cached_transaction(self.local_pos.get(), ord),
+                    local_pos: &self.local_pos,
+                    state: ReaderState::Single,
+                }
+            },
+            ReaderState::Multi => {
+                if unsafe { (*self.meta).num_consumers.load(Ordering::Relaxed) } == 1 {
+                    fence(Ordering::Acquire);
+                    let current = unsafe { (*self.pos).pos_data.load_raw(ord) };
+                    self.local_pos.set(current);
+                    self.state.set(ReaderState::Single);
+                    unsafe {
+                        ReadAttempt {
+                            linked: (*self.pos).pos_data.from_cached_transaction(current, ord),
+                            local_pos: &self.local_pos,
+                            state: ReaderState::Single,
+                        }
+                    }
+                } else {
+                    unsafe {
+                        ReadAttempt {
+                            linked: (*self.pos).pos_data.load_transaction(ord),
+                            local_pos: &self.local_pos,
+                            state: ReaderState::Multi,
+                        }
+                    }
+                }
             }
         }
     }
@@ -150,6 +181,7 @@ impl ReaderGroup {
         ptr::write(new_meta, ReaderMeta { num_consumers: AtomicUsize::new(1) });
         let new_reader = Reader {
             state: Cell::new(ReaderState::Single),
+            local_pos: Cell::new(raw),
             pos: new_pos,
             meta: new_meta as *const ReaderMeta,
         };

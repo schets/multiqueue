@@ -113,6 +113,11 @@ impl CountedIndex {
     }
 
     #[inline(always)]
+    pub fn store_raw(&self, val: usize, ord: Ordering) {
+        self.val.store(val, ord);
+    }
+
+    #[inline(always)]
     pub fn load_count(&self, ord: Ordering) -> usize {
         self.load_raw(ord)
     }
@@ -122,6 +127,16 @@ impl CountedIndex {
         Transaction {
             ptr: &self.val,
             loaded_vals: self.val.load(ord),
+            lord: ord,
+            mask: self.mask,
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_cached_transaction(&self, cached_val: usize, ord: Ordering) -> Transaction {
+        Transaction {
+            ptr: &self.val,
+            loaded_vals: cached_val,
             lord: ord,
             mask: self.mask,
         }
@@ -164,9 +179,10 @@ impl<'a> Transaction<'a> {
     }
 
     #[inline(always)]
-    pub fn commit_direct(self, by: Index, ord: Ordering) {
+    pub fn commit_direct(self, by: Index, ord: Ordering) -> usize {
         let store_val = rm_tag(self.loaded_vals.wrapping_add(by as usize));
         self.ptr.store(store_val, ord);
+        store_val
     }
 
     #[inline(always)]
